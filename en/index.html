@@ -306,7 +306,7 @@ s.parentNode.insertBefore(hm, s);
           <label class="text-sm" title="Horizontal clearance only (length/width), which makes loading and unloading easier. Cartons are stacked flush vertically, with no gap.">Carton gap · horizontal (mm)<input id="cgap" type="number" class="mt-1 border rounded p-2 w-full" value="0"></label>
           <label class="text-sm lg:col-span-2">Loading order (placement priority)
             <select id="packOrder" class="mt-1 border rounded p-2 w-full">
-              <option value="inside" selected>Inside out (fill a column to the roof from the far end, then move toward the doors)</option>
+              <option value="inside" selected>Inside out (fill the innermost row layer by layer, then move toward the doors)</option>
               <option value="bottom">Bottom up (layer by layer, across the width)</option>
               <option value="door">Door end first (start at the doors, stack upward)</option>
               <option value="side">Side to side (columns across the width, stack upward)</option>
@@ -839,7 +839,7 @@ function packBrick(items, spec, gap, ORDER) {
   const containers = [];
   const allWarnings = [];
 
-  // 把一个待装托盘放到某列位的指定高度上（下面「单列堆到顶 / 轮次层推进 / 强制放置」三处共用）
+  // 把一个待装托盘放到某列位的指定高度上（下面「纵深排逐层 / 轮次层推进 / 强制放置」三处共用）
   const pushPallet = (c, st, p, x, y, z) => {
     c.items.push({
       x, y, z,
@@ -927,39 +927,64 @@ function packBrick(items, spec, gap, ORDER) {
     containers.push(c);
     const stacks = columns.map(col => ({ x:col.x, y:col.y, L:col.L, W:col.W, usedH:0, items:[] }));
     let progressed = false;
-    // inside=纵深列优先到顶 / 其余=轮次层推进：
-    //   inside：先取最里端一列(stacks[0])，把能放的托盘一路自底向上堆到柜顶，再往柜门方向推进下一列。
-    //           —— 这是人工装柜真实操作「里端一列堆满到顶 → 隔壁列 → 逐列往门口」。
-    //   bottom/door/side：按每轮给每个仍放得下的列位各放 1 个托盘，逐轮铺满下层再升到上层
-    //           （bottom 是人工打的另一意图：先铺满一层再铺第二层，只是与真实纵深操作不同）。
-    const stackFirst = (ORDER === 'inside');   // inside 采用「单列堆到顶再换列」
-    if (stackFirst) {
-      // 单列优先：对每个列位(已按纵深 xi 由里向外排)，把它一路堆到柜高上限再换下一列
+    // 托盘码放的推进方式：
+    //   inside =「纵深排 → 逐层 → 柜宽」：
+    //     把同一条纵深排（x 相同的若干列位，即横跨柜宽的一排，如 2 托）看成一组，逐层向上码：
+    //     先给本排所有列位各放第 1 层（最里面第一层的 2 托一起放），再各放第 2 层……
+    //     堆到柜顶后，再往外推进下一纵深排。
+    //     —— 既不是「整柜铺满第一层再铺第二层」（现场根本够不到里侧的第二层），
+    //        也不是「单列一路堆到顶」（相邻列位的底层会被高墙挡住，没法下手）。
+    //   bottom/door/side =「整柜逐层」：每轮给每个仍放得下的列位各放 1 个托盘，
+    //     铺满下层再升到上层（保留原行为）。
+    const sliceLayered = (ORDER === 'inside');
+    if (sliceLayered) {
+      // 从待装池里挑「最高且能放进该列位」的托盘（超柜高/本柜限重的跳过）
+      const pickFor = (st) => {
+        let bi = -1, bH = -1;
+        for (let i = 0; i < pool.length; i++) {
+          const p = pool[i];
+          const newH = st.usedH + (+p.H);
+          if (newH > inner.z1 + 1e-6) continue;                       // 超过柜高，放不下
+          if (c.usedWeight + (+p.weight) > maxLoad + 1e-6) continue;   // 超本柜限重
+          if (+p.H > bH) { bH = +p.H; bi = i; }                       // 选最高的可放托盘
+        }
+        return bi;
+      };
+      const putOn = (st, bi) => {
+        const p = pool[bi];
+        c.items.push({
+          x: st.x, y: st.y, z: st.usedH,
+          L: st.L, W: st.W, H: +p.H,
+          name: p.name, refId: p.refId, priority: p.priority, group: p.group,
+          isPallet: true, count: p.count, colorKey: p.colorKey, weight: p.weight,
+          palletH: +p.palletH || 150, goodsH: +p.H - (+p.palletH || 150),
+        });
+        c.usedVol += (st.L * st.W * (+p.H));
+        c.usedWeight += (+p.weight);
+        st.usedH += (+p.H);
+        st.items.push(p);
+        pool.splice(bi, 1);
+        progressed = true;
+      };
+      // stacks 已按 (x, y) 升序（makeKey: x*1e6 + y*1e3）：把 x 相同的相邻列位切成一条纵深排
+      const slices = [];
       for (const st of stacks) {
-        for (;;) {
-          let bi = -1, bH = -1;
-          for (let i = 0; i < pool.length; i++) {
-            const p = pool[i];
-            const newH = st.usedH + (+p.H);
-            if (newH > inner.z1 + 1e-6) continue;                       // 超过柜高，放不下
-            if (c.usedWeight + (+p.weight) > maxLoad + 1e-6) continue;   // 超本柜限重
-            if (+p.H > bH) { bH = +p.H; bi = i; }                       // 选最高的可放托盘
+        const last = slices[slices.length - 1];
+        if (last && Math.round(last[0].x) === Math.round(st.x)) last.push(st);
+        else slices.push([st]);
+      }
+      for (const slice of slices) {
+        // 本排逐层向上：每一轮给排内每个仍放得下的列位各放 1 托（同层横跨柜宽），
+        // 直到本排所有列位都堆不进去，再换下一纵深排（往柜门方向）
+        let anyLayer = true;
+        while (anyLayer) {
+          anyLayer = false;
+          for (const st of slice) {
+            const bi = pickFor(st);
+            if (bi < 0) continue;
+            putOn(st, bi);
+            anyLayer = true;
           }
-          if (bi < 0) break;                                            // 该列堆满/超重，换下一列
-          const p = pool[bi];
-          c.items.push({
-            x: st.x, y: st.y, z: st.usedH,
-            L: st.L, W: st.W, H: +p.H,
-            name: p.name, refId: p.refId, priority: p.priority, group: p.group,
-            isPallet: true, count: p.count, colorKey: p.colorKey, weight: p.weight,
-            palletH: +p.palletH || 150, goodsH: +p.H - (+p.palletH || 150),
-          });
-          c.usedVol += (st.L * st.W * (+p.H));
-          c.usedWeight += (+p.weight);
-          st.usedH += (+p.H);
-          st.items.push(p);
-          pool.splice(bi, 1);
-          progressed = true;
         }
       }
     } else {
@@ -1059,18 +1084,29 @@ function pack(items, spec, gap, order) {
     for(const b of cand) if(inside(px,py,pz,b)) return true;
     return false;
   }
-  // 加入候选点：越界裁剪 + 去重 + 排除被箱子包住的点；按 z 升序插入，便于自底向上放置
+  // inside 需要「纵深排 → 层 → 柜宽」的推进顺序：候选点按 (x, z, y) 排序与择优，
+  // 而不是整柜一律先铺满最底层（那样第二层靠里的位置现实中根本放不进去）。
+  const isInside = (ORDER === 'inside');
+  const pKey = (p) => p.x * 1e6 + p.z * 1e3 + p.y;
+
+  // 加入候选点：越界裁剪 + 去重 + 排除被箱子包住的点；
+  // inside 按「纵深→层→宽」有序插入，其余仍按 z 升序（自底向上）插入
   function addPoint(c,px,py,pz){
     if (px < B.x0-1e-6 || py < B.y0-1e-6 || pz < B.z0-1e-6) return;
     if (px > B.x1+1e-6 || py > B.y1+1e-6 || pz > B.z1+1e-6) return;
+    if (isInside && pz >= B.z1 - 1e-6) return;   // 柜顶候选点放不下任何货，避免无谓堆积
     const key = px.toFixed(0)+','+py.toFixed(0)+','+pz.toFixed(0);
     if (c.pointSet.has(key)) return;
     if (pointInsideAny(c,px,py,pz)) return;
     c.pointSet.add(key);
     c.points.push({x:px,y:py,z:pz});
-    // 始终保持 z 升序（插入排序，列表量小，代价很低）
+    // 始终保持有序（插入排序，列表量小，代价很低）
     let i = c.points.length-1;
-    while (i>0 && c.points[i-1].z > c.points[i].z) { const t=c.points[i-1]; c.points[i-1]=c.points[i]; c.points[i]=t; i--; }
+    if (isInside) {
+      while (i>0 && pKey(c.points[i-1]) > pKey(c.points[i])) { const t=c.points[i-1]; c.points[i-1]=c.points[i]; c.points[i]=t; i--; }
+    } else {
+      while (i>0 && c.points[i-1].z > c.points[i].z) { const t=c.points[i-1]; c.points[i-1]=c.points[i]; c.points[i]=t; i--; }
+    }
   }
   function addExtremePoints(c, box){
     const C = [
@@ -1085,6 +1121,9 @@ function pack(items, spec, gap, order) {
     for (const p of C) addPoint(c, p[0], p[1], p[2]);
   }
   function prunePoints(c){
+    // inside：按纵深排逐层向上码，更靠外的排还要用 z=0 的底层候选点，
+    // 所以不能像整柜层优先那样按 maxZ 一刀切（会把外排底层点删掉导致装不进去）。
+    if (isInside) return;
     // 候选点裁剪：删除比当前顶层低超过 2 个最大箱高的旧点（已填层不再需要），
     // 保留所有可向上堆叠的层；高层点会在装箱时由上层箱子重新生成。列表量因此保持很小。
     // 注意：只做过滤，不做全排序（c.points 已由 addPoint 维持 z 升序）。
@@ -1100,8 +1139,47 @@ function pack(items, spec, gap, order) {
     c.points = kept;
   }
   function findPlacement(it,c){
-    let best=null, bestCost=Infinity, foundZ=null;
     const ors = orientations(it);
+    if (isInside) {
+      // inside = 纵深排优先，同排逐层向上、层内沿柜宽：
+      // 点已按 (x, z, y) 升序 → 第一个放得下的点就是「最里端、最低层、最靠一侧」该放的位置。
+      // 不能沿用下面「只保留最低可行 z 层」的剪枝（那是整柜层优先的语义）。
+      if (it.priority !== 3) {
+        for (const p of c.points) {
+          for (const o of ors) {
+            const L=o[0], W=o[1], H=o[2];
+            const box = {x:p.x, y:p.y, z:p.z, L, W, H};
+            if (box.x+L > B.x1+0.01 || box.y+W > B.y1+0.01 || box.z+H > B.z1+0.01) continue;
+            if (box.x < B.x0-0.01 || box.y < B.y0-0.01 || box.z < B.z0-0.01) continue;
+            const cand = c.hash.query(box);
+            let ok = true;
+            for (const b of cand) { if (overlaps(box,b)) { ok=false; break; } }
+            if (!ok) continue;
+            return {x:box.x,y:box.y,z:box.z,L,W,H};
+          }
+        }
+        return null;
+      }
+      // 易碎/重货(priority=3) 仍按其专用代价函数择优：遍历所有候选点取最小代价
+      let best=null, bestCost=Infinity;
+      for (const p of c.points) {
+        for (const o of ors) {
+          const L=o[0], W=o[1], H=o[2];
+          const box = {x:p.x, y:p.y, z:p.z, L, W, H};
+          if (box.x+L > B.x1+0.01 || box.y+W > B.y1+0.01 || box.z+H > B.z1+0.01) continue;
+          if (box.x < B.x0-0.01 || box.y < B.y0-0.01 || box.z < B.z0-0.01) continue;
+          const cand = c.hash.query(box);
+          let ok = true;
+          for (const b of cand) { if (overlaps(box,b)) { ok=false; break; } }
+          if (!ok) continue;
+          const cost = costOf(box, it);
+          if (cost < bestCost) { bestCost = cost; best = {x:box.x,y:box.y,z:box.z,L,W,H}; }
+          break; // 该位置已找到可行朝向，取首个（与其它顺序的取向一致）
+        }
+      }
+      return best;
+    }
+    let best=null, bestCost=Infinity, foundZ=null;
     // c.points 已按 z 升序维护：扫描到「第一个能放下」的 z 层后只在该层内择优并停止，
     // 既跳过被箱子夹住、全被拒绝的更低层（避免误判柜满），又保证自底向上堆叠。
     // 代价函数只与位置(x,y,z)有关、与朝向无关 -> 同一位置只要找到「第一个放得下的朝向」即最优，立即跳出朝向循环。
@@ -1126,11 +1204,13 @@ function pack(items, spec, gap, order) {
   }
   // 摆放顺序 -> 代价函数（坐标：X=深度/长度，0=柜里端远端壁，l=柜门端；Y=宽度；Z=高度，0=地面）
   // 易碎/重货(priority=3)始终靠柜门端优先，便于最后装卸
-  // 与 packUniformGrid.keyOf 保持同一套语义：inside 为纵深列优先(x 主导)，bottom 层优先(z 主导)，door/side 为列优先
+  // 与 packUniformGrid.keyOf 保持同一套语义：
+  //   inside = 纵深排 → 层 → 柜宽（同一纵深排内先铺满一层再叠上一层，排满再往外）
+  //   bottom = 层优先(z 主导)；door/side = 列优先
   function costOf(box, it){
     if (it.priority === 3) return box.z*1e6 + (B.x1 - (box.x+box.L))*1e3 + box.y;
     switch (ORDER) {
-      case 'inside': return box.x*1e6 + box.z*1e3 + box.y;                  // 从里到外：纵深列优先到顶(x主导)，列内自底向上再铺宽
+      case 'inside': return box.x*1e6 + box.z*1e3 + box.y;                  // 从里到外：纵深排优先(x主导)，排内逐层向上再铺宽
       case 'door':   return (B.x1 - (box.x+box.L))*1e6 + box.z*1e3 + box.y;  // 从外到里：柜门端列优先
       case 'side':   return box.y*1e6 + box.z*1e3 + box.x;                  // 从一侧到另一侧：宽度列优先
       default:       return box.z*1e6 + box.y*1e3 + box.x;                  // 从下到上：层优先，层内沿柜宽
@@ -1154,7 +1234,14 @@ function pack(items, spec, gap, order) {
       c.points = kept;
     }
     const oKey = B.x0.toFixed(0)+','+B.y0.toFixed(0)+','+B.z0.toFixed(0);
-    if (!c.pointSet.has(oKey)) { c.points.push({x:B.x0,y:B.y0,z:B.z0}); c.pointSet.add(oKey); }
+    if (!c.pointSet.has(oKey)) {
+      const op = {x:B.x0,y:B.y0,z:B.z0};
+      if (isInside) {                       // inside 的点表按 (x,z,y) 有序，原点必须插到有序位置
+        let k = 0; while (k < c.points.length && pKey(c.points[k]) < pKey(op)) k++;
+        c.points.splice(k, 0, op);
+      } else c.points.push(op);
+      c.pointSet.add(oKey);
+    }
     prunePoints(c);
   }
   const prioOrder = {1:0, 2:1, 3:2};
@@ -1264,15 +1351,15 @@ function packUniformGrid(items, spec, gap, ORDER, f) {
   if (!best || best.total <= 0) return null;  // 放不下，退回贪心由上层处理
   // 按 ORDER 给网格位置排序（决定 items.length < 容量时优先填哪些槽）
   // 权重设计：主序 *1e6 完全压过次序 *1e3（x/z 最大 12030/2690mm，1e6 量级差足够隔离）
-  //   inside = 纵深列优先到顶(x 主导) → 里端列堆到柜顶，再逐列往柜门推进（真实装柜操作）
+  //   inside = 纵深排优先(x 主序)：同一纵深排内先铺满第 1 层、再叠第 2 层（逐层向上），排满再往柜门推进（真实装柜操作）
   //   bottom = 层优先(z 主导) + 层内沿柜宽推进
   //   door   = 柜门端列优先(x 主导)，列内自下而上
   //   side   = 宽度列优先(y 主导)，列内自下而上
   const keyOf = (x,y,z,uL,uW) => {
     if (ORDER==='door')    return (L-(x+uL))*1e6 + z*1e3 + y;
     if (ORDER==='side')    return y*1e6 + z*1e3 + x;
-    // inside = 纵深列优先到顶（用户确认的真实装柜方式）：
-    //   x 主序(0=里端小值先) → 同一纵深排先自底向上堆到柜顶(z) 再沿柜宽(y)铺满，然后往柜门方向推进下一纵深排
+    // inside = 纵深排 → 层 → 柜宽（用户确认的真实装柜方式）：
+    //   x 主序(0=里端小值先) → 同一纵深排先逐层向上(z) 铺满这一排(每层沿柜宽 y 摆满)，再往柜门推进下一纵深排
     if (ORDER==='inside')  return x*1e6 + z*1e3 + y;
     return z*1e6 + y*1e3 + x;                          // bottom：层优先，层内沿柜宽
   };

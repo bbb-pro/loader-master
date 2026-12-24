@@ -1784,45 +1784,47 @@ function floorTex() {
   });
 }
 
-/* ============ 集装箱写实细节（角件 / 侧梁 / 门端锁杆） ============ */
-// 全部构件都放在内腔（0..l, 0..h, 0..w）之外，绝不与货物体积相交 ——
+/* ============ 集装箱示意外壳（专业装柜工具画法） ============ */
+// 参考 EasyCargo / Cargo-Planner 等装柜工具的通行画法：
+//   集装箱画成「浅色半透明玻璃柜」——货物是主角，箱体只用淡壁面 + 细边框 + 角柱勾出体量。
+//   刻意不画角件、门锁杆、把手这类写实小件：它们在示意图里只会遮挡货物、增加视觉噪点，
+//   而专业装柜工具的示意图目标是「一眼看清货怎么摆」，不是「渲染一只真箱子」。
+// 构件全部落在内腔（0..l, 0..h, 0..w）之外，绝不与货物体积相交 ——
 // 否则满柜时与货面共面会 z-fighting。不带 userData.boxIdx，点击拾取会自动跳过。
 function addContainerDetail(b) {
-  const steel = new THREE.MeshStandardMaterial({ color: 0x6b7a8c, map: metalTex(), roughness: 0.48, metalness: 0.55 });
-  const dark  = new THREE.MeshStandardMaterial({ color: 0x4b5563, map: metalTex(), roughness: 0.58, metalness: 0.5 });
-  const rod   = new THREE.MeshStandardMaterial({ color: 0x9aa7b5, roughness: 0.35, metalness: 0.72 });
+  const L = b.l, H = b.h, W = b.w;
+  const OUT = 18;                     // 箱壁向外偏移 mm：避免与贴柜货面共面 z-fighting
   const put = (geo, mat, x, y, z) => {
     const m = new THREE.Mesh(geo, mat);
     m.position.set(x, y, z);
     m.userData = { part: 'container' };
     scene.add(m);
+    return m;
   };
-  const L = b.l, H = b.h, W = b.w, T = 70;   // 构件厚度 mm
-  // 8 个角件：整体落在内腔外侧的角上
-  const cGeo = new THREE.BoxGeometry(190, 150, 190);
-  for (const sx of [0, L]) for (const sy of [0, H]) for (const sz of [0, W]) {
-    put(cGeo, dark, sx + (sx ? 95 : -95), sy + (sy ? 75 : -75), sz + (sz ? 95 : -95));
+  // ── 半透明箱壁：左/右侧壁 + 尾板（柜里端）。顶面与门端刻意留空，俯视/斜视不挡货。
+  //    depthWrite:false → 货物永远先画、箱壁后混合，透过箱壁能看清里面的货。
+  const glass = new THREE.MeshStandardMaterial({
+    color: 0xb8c9dc, transparent: true, opacity: 0.22,
+    roughness: 0.95, metalness: 0, side: THREE.DoubleSide, depthWrite: false,
+  });
+  const sideGeo = new THREE.PlaneGeometry(L, H);
+  put(sideGeo, glass, L / 2, H / 2, -OUT);            // 侧壁 z=0
+  put(sideGeo, glass, L / 2, H / 2, W + OUT);         // 侧壁 z=W
+  const back = put(new THREE.PlaneGeometry(W, H), glass, -OUT, H / 2, W / 2);   // 尾板 x=0
+  back.rotation.y = Math.PI / 2;
+  // ── 四根角柱：细长条，代替原来的大块角件，勾出箱体的竖向骨架
+  const steel = new THREE.MeshStandardMaterial({
+    color: 0x8fa1b5, map: metalTex(), roughness: 0.55, metalness: 0.35,
+  });
+  const postGeo = new THREE.BoxGeometry(60, H, 60);
+  for (const sx of [0, L]) for (const sz of [0, W]) {
+    put(postGeo, steel, sx + (sx ? 30 : -30), H / 2, sz + (sz ? 30 : -30));
   }
-  // 侧梁：沿长度方向，贴在左右两面箱壁外侧与顶/底面外侧
-  const railX = new THREE.BoxGeometry(L + 2 * T, T, T);
-  put(railX, steel, L / 2, T / 2, -T / 2);
-  put(railX, steel, L / 2, T / 2, W + T / 2);
-  put(railX, steel, L / 2, H - T / 2, -T / 2);
-  put(railX, steel, L / 2, H - T / 2, W + T / 2);
-  // 横梁：前后两端 + 顶/底，勾出箱体骨架
-  const railZ = new THREE.BoxGeometry(T, T, W + 2 * T);
-  put(railZ, steel, -T / 2, T / 2, W / 2);
-  put(railZ, steel, -T / 2, H - T / 2, W / 2);
-  put(railZ, steel, L + T / 2, T / 2, W / 2);
-  put(railZ, steel, L + T / 2, H - T / 2, W / 2);
-  // 门端（x=L 平面外侧）：门楣/门槛 + 4 根锁杆 + 2 个把手
-  const doorX = L + T / 2;
-  put(new THREE.BoxGeometry(T, T, W + 2 * T), steel, doorX, H - T / 2, W / 2);
-  put(new THREE.BoxGeometry(T, T, W + 2 * T), steel, doorX, T / 2, W / 2);
-  const rodGeo = new THREE.CylinderGeometry(28, 28, H - 2 * T, 10);
-  for (const rz of [W * 0.16, W * 0.37, W * 0.63, W * 0.84]) put(rodGeo, rod, doorX, H / 2, rz);
-  put(new THREE.BoxGeometry(150, 90, 210), rod, doorX + 40, H * 0.42, W * 0.26);
-  put(new THREE.BoxGeometry(150, 90, 210), rod, doorX + 40, H * 0.42, W * 0.74);
+  // ── 门端（x=L）：只画框 —— 门楣 + 门槛。不画门板（会把货挡死）、不画锁杆/把手。
+  //    门柱已由上面的角柱覆盖，无需重复。
+  const lintel = new THREE.BoxGeometry(60, 60, W + 120);
+  put(lintel, steel, L + 30, H - 30, W / 2);          // 门楣
+  put(lintel, steel, L + 30, 30, W / 2);              // 门槛
 }
 
 function initThree() {
@@ -2000,7 +2002,7 @@ function render3D(ci, selColor=0xfbbf24) {
   const edges = new THREE.LineSegments(new THREE.EdgesGeometry(cBox), new THREE.LineBasicMaterial({color:0x334155}));
   edges.position.set(b.l/2, b.h/2, b.w/2);
   scene.add(edges);
-  // 集装箱实体细节：角件 + 顶/底侧梁 + 门端锁杆（全部在内腔外，不遮挡货物）
+  // 集装箱示意外壳：半透明箱壁 + 角柱 + 门框（全部在内腔外，不遮挡货物）
   addContainerDetail(b);
   // 地板：板条纹 + 四边渐暗（假 AO）。灰度贴图乘在原底色上，不改变地板色相
   const floor = new THREE.Mesh(new THREE.PlaneGeometry(b.l, b.w), new THREE.MeshStandardMaterial({

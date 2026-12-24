@@ -36,7 +36,7 @@
 <link rel="alternate" hreflang="zh-CN" href="https://057300.xyz/loader-master/" />
 <link rel="alternate" hreflang="en" href="https://057300.xyz/loader-master/en/" />
 <link rel="alternate" hreflang="x-default" href="https://057300.xyz/loader-master/" />
-<meta property="og:updated_time" content="2026-12-17T14:27:00+08:00" />
+<meta property="og:updated_time" content="2026-12-24T09:08:00+08:00" />
 
 <link rel="icon" href="./favicon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="./icon-512.png" />
@@ -161,7 +161,7 @@
       "author": { "@type": "Person", "name": "星辰月光酿大树" },
       "publisher": { "@id": "https://057300.xyz/loader-master/#organization" },
       "isPartOf": { "@id": "https://057300.xyz/loader-master/#website" },
-      "dateModified": "2026-12-17",
+      "dateModified": "2026-12-24",
       "keywords": "装柜计算,集装箱装柜计算,装箱算法,托盘码盘,20GP,40GP,40HQ,45HQ,装载率",
       "audience": { "@type": "Audience", "audienceType": "外贸跟单、货代、电商物流、包装设计" },
       "license": "https://creativecommons.org/licenses/by-nc-sa/4.0/"
@@ -488,7 +488,7 @@ s.parentNode.insertBefore(hm, s);
     <p class="text-sm text-slate-600 mb-3">
       「装柜大师」是「包装&amp;物流工具箱」中的集装箱装柜计算工具，由独立开发者「星辰月光酿大树」维护。
       站点面向包装设计、电商物流与外贸跟单场景，所有工具均为纯前端实现，数据不出浏览器。
-      本页最后更新于 <time datetime="2026-12-17">2026 年 12 月 17 日</time>。
+      本页最后更新于 <time datetime="2026-12-24">2026 年 12 月 24 日</time>。
     </p>
     <ul class="text-sm text-slate-600 space-y-1 list-disc list-inside mb-3">
       <li><a class="text-blue-600 hover:underline" href="https://057300.xyz/">包装&amp;物流工具箱 · 首页与全部工具</a></li>
@@ -1550,11 +1550,12 @@ let _sceneDirty = true;         // 场景需要重绘（按需渲染用）
 
 // 清空上一次渲染出的货物/线框，并释放 GPU 资源。
 // 只 scene.remove 而不 dispose，几何体与材质会一直留在显存里 —— 反复切柜 tab 会持续泄漏。
-// 场景前 2 个对象是光源（initThree 里只加一次），始终保留。
+// 带 userData.persist 的对象（initThree 里只加一次的灯光等）始终保留，其余全部释放。
 function clearSceneObjects() {
   if (!scene) return;
-  while (scene.children.length > 2) {
-    const obj = scene.children[scene.children.length - 1];
+  for (let i = scene.children.length - 1; i >= 0; i--) {
+    const obj = scene.children[i];
+    if (obj.userData && obj.userData.persist) continue;
     scene.remove(obj);
     obj.traverse(o => {
       if (o.geometry && o.geometry.dispose) o.geometry.dispose();
@@ -1691,13 +1692,140 @@ function showPickMenuAt(canvas, b) {
   pop.style.left = (rect.left - areaRect.left + 12) + 'px';
   pop.style.bottom = (areaRect.bottom - rect.bottom + 12) + 'px';
 }
+/* ============ 程序化贴图（轻写实，canvas 生成，零外部资源） ============ */
+// 全部是灰度微噪（r=g=b），乘到材质 color 上只改变明暗、不改色相 ——
+// 「录入色块 = 3D 货物色」的 skuColor 契约因此仍然成立。贴图对象全局共享，切柜不重建。
+const _texCache = {};
+function _mkTex(key, size, draw) {
+  if (_texCache[key]) return _texCache[key];
+  const cv = document.createElement('canvas'); cv.width = cv.height = size;
+  draw(cv.getContext('2d'), size);
+  const t = new THREE.CanvasTexture(cv);
+  t.wrapS = t.wrapT = THREE.RepeatWrapping;
+  t.anisotropy = (typeof renderer !== 'undefined' && renderer) ? Math.min(4, renderer.capabilities.getMaxAnisotropy()) : 1;
+  t.colorSpace = THREE.SRGBColorSpace;
+  _texCache[key] = t;
+  return t;
+}
+// 背板：极淡竖向渐变，替代纯色底
+function bgTex() {
+  return _mkTex('bg', 32, (g, s) => {
+    const gr = g.createLinearGradient(0, 0, 0, s);
+    gr.addColorStop(0, '#e7edf4'); gr.addColorStop(1, '#f7f9fc');
+    g.fillStyle = gr; g.fillRect(0, 0, s, s);
+  });
+}
+// 牛皮纸：纤维噪点（对比压得很低，只留 ±5% 明度起伏），贴纸箱色块上不改色相
+function paperTex() {
+  return _mkTex('paper', 256, (g, s) => {
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, s, s);
+    for (let i = 0; i < 2600; i++) {
+      const v = 236 + ((i * 37) % 19);
+      g.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')';
+      g.fillRect((i * 73) % s, (i * 151) % s, 1 + (i % 3), 1);
+    }
+    g.strokeStyle = 'rgba(214,214,214,0.5)'; g.lineWidth = 1;
+    for (let i = 0; i < 26; i++) {
+      const y = (i * 61) % s;
+      g.beginPath(); g.moveTo(0, y); g.lineTo(s, y + ((i % 5) - 2) * 2); g.stroke();
+    }
+  });
+}
+// 木纹：托盘板条缝 + 木纹 + 节疤，灰度（托盘主色仍是 0x8b5e34，与图例一致）
+function woodTex() {
+  return _mkTex('wood', 256, (g, s) => {
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, s, s);
+    g.fillStyle = 'rgba(122,122,122,0.55)';
+    for (let i = 1; i < 4; i++) g.fillRect(0, i * s / 4 - 3, s, 6);
+    for (let i = 0; i < 90; i++) {
+      const y = (i * 29) % s, a = 0.10 + (i % 5) * 0.035;
+      g.fillStyle = 'rgba(150,150,150,' + a + ')';
+      g.fillRect(0, y, s, 1 + (i % 2));
+    }
+    for (let i = 0; i < 5; i++) {
+      g.fillStyle = 'rgba(124,124,124,0.35)';
+      g.beginPath(); g.ellipse((i * 97) % s, (i * 53) % s, 7 + i, 3 + (i % 3), 0, 0, 7); g.fill();
+    }
+  });
+}
+// 铁皮：竖向瓦楞 + 划痕，灰度（集装箱细节主色单独设）
+function metalTex() {
+  return _mkTex('metal', 256, (g, s) => {
+    for (let x = 0; x < s; x++) {
+      const v = 205 + Math.round(32 * Math.sin(x * Math.PI * 2 / 22));
+      g.fillStyle = 'rgb(' + v + ',' + v + ',' + v + ')';
+      g.fillRect(x, 0, 1, s);
+    }
+    for (let i = 0; i < 60; i++) {
+      const v = 150 + (i % 40);
+      g.fillStyle = 'rgba(' + v + ',' + v + ',' + v + ',0.28)';
+      g.fillRect((i * 89) % s, (i * 47) % s, 12 + (i % 30), 1 + (i % 2));
+    }
+  });
+}
+// 地板：纵向板条 + 四边渐暗（假 AO），灰度
+function floorTex() {
+  return _mkTex('floor', 256, (g, s) => {
+    g.fillStyle = '#ffffff'; g.fillRect(0, 0, s, s);
+    for (let i = 1; i < 8; i++) {
+      g.fillStyle = 'rgba(162,162,162,0.5)';
+      g.fillRect(i * s / 8 - 1, 0, 2, s);
+    }
+    const grd = g.createRadialGradient(s / 2, s / 2, s * 0.16, s / 2, s / 2, s * 0.72);
+    grd.addColorStop(0, 'rgba(255,255,255,0)');
+    grd.addColorStop(1, 'rgba(112,112,112,0.5)');
+    g.fillStyle = grd; g.fillRect(0, 0, s, s);
+  });
+}
+
+/* ============ 集装箱写实细节（角件 / 侧梁 / 门端锁杆） ============ */
+// 全部构件都放在内腔（0..l, 0..h, 0..w）之外，绝不与货物体积相交 ——
+// 否则满柜时与货面共面会 z-fighting。不带 userData.boxIdx，点击拾取会自动跳过。
+function addContainerDetail(b) {
+  const steel = new THREE.MeshStandardMaterial({ color: 0x6b7a8c, map: metalTex(), roughness: 0.48, metalness: 0.55 });
+  const dark  = new THREE.MeshStandardMaterial({ color: 0x4b5563, map: metalTex(), roughness: 0.58, metalness: 0.5 });
+  const rod   = new THREE.MeshStandardMaterial({ color: 0x9aa7b5, roughness: 0.35, metalness: 0.72 });
+  const put = (geo, mat, x, y, z) => {
+    const m = new THREE.Mesh(geo, mat);
+    m.position.set(x, y, z);
+    m.userData = { part: 'container' };
+    scene.add(m);
+  };
+  const L = b.l, H = b.h, W = b.w, T = 70;   // 构件厚度 mm
+  // 8 个角件：整体落在内腔外侧的角上
+  const cGeo = new THREE.BoxGeometry(190, 150, 190);
+  for (const sx of [0, L]) for (const sy of [0, H]) for (const sz of [0, W]) {
+    put(cGeo, dark, sx + (sx ? 95 : -95), sy + (sy ? 75 : -75), sz + (sz ? 95 : -95));
+  }
+  // 侧梁：沿长度方向，贴在左右两面箱壁外侧与顶/底面外侧
+  const railX = new THREE.BoxGeometry(L + 2 * T, T, T);
+  put(railX, steel, L / 2, T / 2, -T / 2);
+  put(railX, steel, L / 2, T / 2, W + T / 2);
+  put(railX, steel, L / 2, H - T / 2, -T / 2);
+  put(railX, steel, L / 2, H - T / 2, W + T / 2);
+  // 横梁：前后两端 + 顶/底，勾出箱体骨架
+  const railZ = new THREE.BoxGeometry(T, T, W + 2 * T);
+  put(railZ, steel, -T / 2, T / 2, W / 2);
+  put(railZ, steel, -T / 2, H - T / 2, W / 2);
+  put(railZ, steel, L + T / 2, T / 2, W / 2);
+  put(railZ, steel, L + T / 2, H - T / 2, W / 2);
+  // 门端（x=L 平面外侧）：门楣/门槛 + 4 根锁杆 + 2 个把手
+  const doorX = L + T / 2;
+  put(new THREE.BoxGeometry(T, T, W + 2 * T), steel, doorX, H - T / 2, W / 2);
+  put(new THREE.BoxGeometry(T, T, W + 2 * T), steel, doorX, T / 2, W / 2);
+  const rodGeo = new THREE.CylinderGeometry(28, 28, H - 2 * T, 10);
+  for (const rz of [W * 0.16, W * 0.37, W * 0.63, W * 0.84]) put(rodGeo, rod, doorX, H / 2, rz);
+  put(new THREE.BoxGeometry(150, 90, 210), rod, doorX + 40, H * 0.42, W * 0.26);
+  put(new THREE.BoxGeometry(150, 90, 210), rod, doorX + 40, H * 0.42, W * 0.74);
+}
+
 function initThree() {
   const canvas = document.getElementById('canvas3d');
   const W = canvas.clientWidth || 800, H = canvas.clientHeight || 440;
   renderer = new THREE.WebGLRenderer({ canvas, antialias:true, preserveDrawingBuffer:true });
   renderer.setPixelRatio(window.devicePixelRatio);
   renderer.setSize(W, H, false);
-  scene = new THREE.Scene(); scene.background = new THREE.Color(0xf1f5f9);
+  scene = new THREE.Scene(); scene.background = bgTex();
   // ⚠️ near/far 跨度直接决定深度精度：原先 1 / 200000（20 万倍）时，
   // 24 位深度缓冲在 5~15m 处精度只有 1~7mm，贴着箱面画的线条会整排整排被吞掉
   //（表现就是「某些排的纸箱没有中缝」）。场景单位是 mm、最大对象 14m，
@@ -1725,8 +1853,14 @@ function initThree() {
   // 兜底：deltaY 为 0 的横向滚轮等情况下 OrbitControls 不会产生 change，这里直接标脏确保至少重绘一帧，
   // 避免出现「滚动有动作但画面不动」的错觉。
   canvas.addEventListener('wheel', () => { _sceneDirty = true; }, { passive: true });
-  scene.add(new THREE.AmbientLight(0xffffff, 0.85));
-  const dir = new THREE.DirectionalLight(0xffffff, 0.6); dir.position.set(1,1.5,1); scene.add(dir);
+  // 轻写实灯光：半球光打底（天光/地光）+ 主光塑形 + 冷色补光抬暗部。
+  // 刻意不用 toneMapping：ACES 会改色相，「录入色块 = 3D 货物色」的 skuColor 契约就对不上了。
+  const hemi = new THREE.HemisphereLight(0xffffff, 0x93a5b8, 0.8);
+  hemi.userData.persist = true; scene.add(hemi);
+  const key = new THREE.DirectionalLight(0xfff2df, 0.58); key.position.set(1, 1.5, 1);
+  key.userData.persist = true; scene.add(key);
+  const fill = new THREE.DirectionalLight(0xdbe8f5, 0.24); fill.position.set(-1.2, 0.7, -0.8);
+  fill.userData.persist = true; scene.add(fill);
   // 持续渲染循环：让 OrbitControls 阻尼与拖拽实时刷新画面
   // 按需渲染：OrbitControls.update() 在相机真的发生变化时返回 true（含阻尼的收尾帧），
   // 只有此时（或显式标脏）才真正 draw —— 静止时彻底不占 GPU/CPU，不再 60fps 空转。
@@ -1860,15 +1994,19 @@ function render3D(ci, selColor=0xfbbf24) {
   const edges = new THREE.LineSegments(new THREE.EdgesGeometry(cBox), new THREE.LineBasicMaterial({color:0x334155}));
   edges.position.set(b.l/2, b.h/2, b.w/2);
   scene.add(edges);
-  // 地板
-  const floor = new THREE.Mesh(new THREE.PlaneGeometry(b.l, b.w), new THREE.MeshBasicMaterial({color:0xe2e8f0, side:THREE.DoubleSide}));
+  // 集装箱实体细节：角件 + 顶/底侧梁 + 门端锁杆（全部在内腔外，不遮挡货物）
+  addContainerDetail(b);
+  // 地板：板条纹 + 四边渐暗（假 AO）。灰度贴图乘在原底色上，不改变地板色相
+  const floor = new THREE.Mesh(new THREE.PlaneGeometry(b.l, b.w), new THREE.MeshStandardMaterial({
+    color: 0xe2e8f0, map: floorTex(), side: THREE.DoubleSide, roughness: 0.92, metalness: 0,
+  }));
   floor.rotation.x = -Math.PI/2; floor.position.set(b.l/2, 0, b.w/2); scene.add(floor);
   for (let idx = 0; idx < c.items.length; idx++) {
     const it = c.items[idx];
     if (it.isPallet) {
       // 木色托盘底座（底部 palletH）
       const pGeo = new THREE.BoxGeometry(it.L, it.palletH, it.W);
-      const pMesh = new THREE.Mesh(pGeo, new THREE.MeshLambertMaterial({color:0x8b5e34}));
+      const pMesh = new THREE.Mesh(pGeo, new THREE.MeshStandardMaterial({color:0x8b5e34, map:woodTex(), roughness:0.82, metalness:0}));
       pMesh.position.set(it.x + it.L/2, it.z + it.palletH/2, it.y + it.W/2);
       pMesh.userData = Object.assign({}, it, { boxIdx: idx, part: 'pallet' }); scene.add(pMesh);
       const pEdge = new THREE.LineSegments(new THREE.EdgesGeometry(pGeo), new THREE.LineBasicMaterial({color:0x5a3a1f}));
@@ -1877,7 +2015,7 @@ function render3D(ci, selColor=0xfbbf24) {
       scene.add(pEdge);
       // 上方货物色块（goodsH）
       const gGeo = new THREE.BoxGeometry(it.L, it.goodsH, it.W);
-      const gMesh = new THREE.Mesh(gGeo, new THREE.MeshLambertMaterial({color:skuColor(it.colorKey)}));
+      const gMesh = new THREE.Mesh(gGeo, new THREE.MeshStandardMaterial({color:skuColor(it.colorKey), map:paperTex(), roughness:0.88, metalness:0}));
       gMesh.position.set(it.x + it.L/2, it.z + it.palletH + it.goodsH/2, it.y + it.W/2);
       gMesh.userData = Object.assign({}, it, { boxIdx: idx, part: 'goods' }); scene.add(gMesh);
       const gEdge = new THREE.LineSegments(new THREE.EdgesGeometry(gGeo), new THREE.LineBasicMaterial({color:0x000000}));
@@ -1892,7 +2030,7 @@ function render3D(ci, selColor=0xfbbf24) {
       }
     } else {
       const geo = new THREE.BoxGeometry(it.L, it.H, it.W);
-      const mesh = new THREE.Mesh(geo, new THREE.MeshLambertMaterial({color:skuColor(it.colorKey)}));
+      const mesh = new THREE.Mesh(geo, new THREE.MeshStandardMaterial({color:skuColor(it.colorKey), map:paperTex(), roughness:0.88, metalness:0}));
       mesh.position.set(it.x + it.L/2, it.z + it.H/2, it.y + it.W/2);
       mesh.userData = Object.assign({}, it, { boxIdx: idx, part: 'carton' }); scene.add(mesh);
       // 纸箱加一圈黑色描边，便于在 3D 中快速识别

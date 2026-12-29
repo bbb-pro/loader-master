@@ -1495,7 +1495,7 @@ function doCalc() {
     renderTabs();
     renderDetail();
     // 结果区已显示，等一帧让布局完成再渲染，避免 canvas 尺寸为 0
-    requestAnimationFrame(() => render3D(activeContainer));
+    requestAnimationFrame(() => render3D(activeContainer, 0xfbbf24, true));
   }, 20);
 }
 
@@ -1527,7 +1527,7 @@ function renderTabs() {
       activeContainer = i;
       selectedBoxIdx = -1;                                   // 换柜后旧下标失效，必须重置
       document.getElementById('pickInfo').classList.add('hidden');
-      renderTabs(); renderDetail(); render3D(i);
+      renderTabs(); renderDetail(); render3D(i, 0xfbbf24, true);
     };
     t.appendChild(b);
   });
@@ -2005,7 +2005,9 @@ function palletCartonLineSegments(it) {
   return grp;
 }
 
-function render3D(ci, selColor=0xfbbf24) {
+// fitCamera=true 时才自动取景（新结果 / 切柜）；点选、旋转、删除、PDF 快照一律保持用户当前视角，
+// 否则拖动旋转后松手落在托盘上会触发选中 → 整个相机被拉回默认机位（「复位」bug）。
+function render3D(ci, selColor=0xfbbf24, fitCamera=false) {
   if (!renderer) initThree();
   const canvas = renderer.domElement;
   const w = canvas.clientWidth || 800, h = canvas.clientHeight || 440;
@@ -2074,26 +2076,29 @@ function render3D(ci, selColor=0xfbbf24) {
     scene.add(sEdge);
   }
   // 自动取景：根据货物包围盒让货物充满视图（避免大柜内小货被缩成看不见的点）
-  let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
-  for (const it of c.items){
-    minX=Math.min(minX,it.x); maxX=Math.max(maxX,it.x+it.L);
-    minY=Math.min(minY,it.z); maxY=Math.max(maxY,it.z+it.H);
-    minZ=Math.min(minZ,it.y); maxZ=Math.max(maxZ,it.y+it.W);
+  // 只在 fitCamera=true（新结果/切柜）时执行；选中高亮、旋转删除后重绘都不动相机
+  if (fitCamera) {
+    let minX=Infinity,minY=Infinity,minZ=Infinity,maxX=-Infinity,maxY=-Infinity,maxZ=-Infinity;
+    for (const it of c.items){
+      minX=Math.min(minX,it.x); maxX=Math.max(maxX,it.x+it.L);
+      minY=Math.min(minY,it.z); maxY=Math.max(maxY,it.z+it.H);
+      minZ=Math.min(minZ,it.y); maxZ=Math.max(maxZ,it.y+it.W);
+    }
+    if (!isFinite(minX)) { minX=0;maxX=b.l;minY=0;maxY=b.h;minZ=0;maxZ=b.w; }
+    // 世界坐标: X=长(x), Y=高(z), Z=宽(y)
+    const cxc=(minX+maxX)/2, cyc=(minY+maxY)/2, czc=(minZ+maxZ)/2;
+    const sizeX=maxX-minX, sizeY=maxY-minY, sizeZ=maxZ-minZ;
+    const radius=Math.max(sizeX,sizeY,sizeZ)/2 || 1;
+    const fov=camera.fov*Math.PI/180;
+    let dist=(radius/Math.sin(fov/2))*1.5;
+    dist=Math.max(dist, Math.max(sizeX,sizeY,sizeZ)*1.3);
+    const dir=new THREE.Vector3(1,0.8,1).normalize();
+    const center=new THREE.Vector3(cxc, cyc, czc);
+    camera.position.copy(center.clone().add(dir.multiplyScalar(dist)));
+    camera.lookAt(center);
+    controls.target.copy(center);
+    controls.update();
   }
-  if (!isFinite(minX)) { minX=0;maxX=b.l;minY=0;maxY=b.h;minZ=0;maxZ=b.w; }
-  // 世界坐标: X=长(x), Y=高(z), Z=宽(y)
-  const cxc=(minX+maxX)/2, cyc=(minY+maxY)/2, czc=(minZ+maxZ)/2;
-  const sizeX=maxX-minX, sizeY=maxY-minY, sizeZ=maxZ-minZ;
-  const radius=Math.max(sizeX,sizeY,sizeZ)/2 || 1;
-  const fov=camera.fov*Math.PI/180;
-  let dist=(radius/Math.sin(fov/2))*1.5;
-  dist=Math.max(dist, Math.max(sizeX,sizeY,sizeZ)*1.3);
-  const dir=new THREE.Vector3(1,0.8,1).normalize();
-  const center=new THREE.Vector3(cxc, cyc, czc);
-  camera.position.copy(center.clone().add(dir.multiplyScalar(dist)));
-  camera.lookAt(center);
-  controls.target.copy(center);
-  controls.update();
   renderer.render(scene, camera);
   _sceneDirty = false;   // 已同步画完，清脏标记，避免渲染循环再重复画一帧同样的画面
 }
@@ -2114,8 +2119,20 @@ document.getElementById('detailTable').addEventListener('dblclick', e => {
   if (!tr) return;
   selectBox(parseInt(tr.dataset.idx, 10));
 });
+// 拖动与点选区分：OrbitControls 拖完松开时浏览器仍会补发 click，
+// 若按下到松开的位移超过阈值则视为拖动旋转/平移，不当作点选。
+// （否则松手时鼠标停在托盘上 → 命中箱子 → 走选中/重绘流程）
+let _pickDownXY = null;
+document.getElementById('canvas3d').addEventListener('pointerdown', e => {
+  _pickDownXY = { x: e.clientX, y: e.clientY };
+});
 // 点击拾取：选中箱子后显示含「旋转/删除」的操作菜单（参考手动装柜网站）
 document.getElementById('canvas3d').addEventListener('click', e => {
+  const down = _pickDownXY; _pickDownXY = null;
+  if (down) {
+    const dx = e.clientX - down.x, dy = e.clientY - down.y;
+    if (dx * dx + dy * dy > 25) return;   // 位移 >5px = 拖动，不点选
+  }
   if (!renderer) return;
   const rect = renderer.domElement.getBoundingClientRect();
   const mouse = new THREE.Vector2(((e.clientX-rect.left)/rect.width)*2-1, -((e.clientY-rect.top)/rect.height)*2+1);

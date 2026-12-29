@@ -36,7 +36,7 @@
 <link rel="alternate" hreflang="zh-CN" href="https://057300.xyz/loader-master/" />
 <link rel="alternate" hreflang="en" href="https://057300.xyz/loader-master/en/" />
 <link rel="alternate" hreflang="x-default" href="https://057300.xyz/loader-master/" />
-<meta property="og:updated_time" content="2026-12-24T09:08:00+08:00" />
+<meta property="og:updated_time" content="2026-12-29T15:34:00+08:00" />
 
 <link rel="icon" href="../favicon.svg" type="image/svg+xml" />
 <link rel="apple-touch-icon" href="../icon-512.png" />
@@ -164,7 +164,7 @@
       "author": { "@type": "Person", "name": "星辰月光酿大树" },
       "publisher": { "@id": "https://057300.xyz/loader-master/en/#organization" },
       "isPartOf": { "@id": "https://057300.xyz/loader-master/en/#website" },
-      "dateModified": "2026-12-24",
+      "dateModified": "2026-12-29",
       "keywords": "container loading calculator,container capacity,carton loading,pallet pattern,palletizing,20GP,40GP,40HQ,45HQ,fill rate",
       "audience": { "@type": "Audience", "audienceType": "Export sales, freight forwarders, e-commerce logistics, packaging engineers" },
       "license": "https://creativecommons.org/licenses/by-nc-sa/4.0/"
@@ -488,7 +488,7 @@ s.parentNode.insertBefore(hm, s);
     <h2 class="text-lg font-bold mb-3">About this site and its author</h2>
     <p class="text-sm text-slate-600 mb-3">
       Loader Master is the container loading tool inside the Packaging &amp; Logistics Toolkit, maintained by the independent developer 星辰月光酿大树. The site targets packaging design, e-commerce logistics and export order follow-up, and every tool is pure front-end: no data leaves your browser.
-      Last updated <time datetime="2026-12-24">24 December 2026</time>.
+      Last updated <time datetime="2026-12-29">29 December 2026</time>.
     </p>
     <ul class="text-sm text-slate-600 space-y-1 list-disc list-inside mb-3">
       <li><a class="text-blue-600 hover:underline" href="https://057300.xyz/">Packaging &amp; Logistics Toolkit - home and all tools</a></li>
@@ -1900,8 +1900,9 @@ function palletCartonLineSegments(it) {
   // 相机 near=20 / far=80000 时，24 位深度缓冲在 5~15m 处精度约 1~7mm，
   // 抬少了会按「到相机的距离」整排整排地被吞掉（看起来就是「某排没中缝」）；2mm 已实测够用。
   const LIFT = 2;
-  // 外框线宽（mm）。太小在缩远时掉到亚像素、看起来比 1px 还淡；按箱体尺寸自适应并夹在 8~22mm。
-  const EW = Math.max(8, Math.min(22, Math.min(bl, bw) * 0.045));
+  // 外框线宽（mm）。太小在缩远时掉到亚像素、看起来比 1px 还淡；按箱体尺寸自适应并夹在 12~32mm。
+  // 2026-12-29 加粗（原 8~22mm / 4.5%）：飞哥反馈纸箱边缘不够明显。
+  const EW = Math.max(12, Math.min(32, Math.min(bl, bw) * 0.06));
   const epts = [];   // 外框（粗）：薄片三角形
   const spts = [];   // 中缝（细）：虚线线段
   // 一个四边形 → 2 个三角形
@@ -1917,6 +1918,10 @@ function palletCartonLineSegments(it) {
     quad(x-w/2,ya,z, x-w/2,yb2,z, x+w/2,yb2,z, x+w/2,ya,z);
     quad(x,ya,z-w/2, x,yb2,z-w/2, x,yb2,z+w/2, x,ya,z+w/2);
   };
+  // 侧壁腰线（层分界）：贴在竖直面上的横带，沿 y 撑开宽度。
+  // eX/eZ 是水平面片，画到侧壁上会一半插进货里；侧壁需要的是竖直面内的横带。
+  const eWallZ = (xa, xb, y, zc, w) => quad(xa,y-w/2,zc, xb,y-w/2,zc, xb,y+w/2,zc, xa,y+w/2,zc);
+  const eWallX = (za, zb, y, xc, w) => quad(xc,y-w/2,za, xc,y-w/2,zb, xc,y+w/2,zb, xc,y+w/2,za);
   const seg = (x1,y1,z1,x2,y2,z2) => spts.push(x1,y1,z1, x2,y2,z2);
   // 极端箱数（>1200 箱/托）只画层框，避免几何量失控
   const dense = perLayer * layers <= 1200;
@@ -1926,7 +1931,13 @@ function palletCartonLineSegments(it) {
     const yt = Math.min(yBase + (k + 1) * bh, yTop) + LIFT;
     const nThis = Math.min(perLayer, total - k * perLayer);
     if (nThis <= 0) break;
-    // 该层 4 条外框竖棱 → 侧面能看出层与层的分界
+    // 层分界腰线：每层底沿绕托盘四周一圈（最上层顶沿循环后再补一圈）→ 侧壁一眼读出码了几层。
+    // 与竖棱同一深度策略：贴面共面 + depthWrite:false + depthFunc LessEqual，LIFT=2 已实测无 z-fighting。
+    eWallZ(x0, x0 + it.L, yb, z0, EW);
+    eWallZ(x0, x0 + it.L, yb, z0 + it.W, EW);
+    eWallX(z0, z0 + it.W, yb, x0, EW);
+    eWallX(z0, z0 + it.W, yb, x0 + it.L, EW);
+    // 该层 4 条外框竖棱
     eY(x0, yb, yt, z0, EW);
     eY(x0 + it.L, yb, yt, z0, EW);
     eY(x0, yb, yt, z0 + it.W, EW);
@@ -1959,6 +1970,11 @@ function palletCartonLineSegments(it) {
       else          seg(bx + cl / 2, yt, bz, bx + cl / 2, yt, bz + cw);
     }
   }
+  // 最上层顶沿一圈腰线，与顶面轮廓接成闭环（顶面轮廓是水平片，这条补上竖直面）
+  eWallZ(x0, x0 + it.L, yTop + LIFT, z0, EW);
+  eWallZ(x0, x0 + it.L, yTop + LIFT, z0 + it.W, EW);
+  eWallX(z0, z0 + it.W, yTop + LIFT, x0, EW);
+  eWallX(z0, z0 + it.W, yTop + LIFT, x0 + it.L, EW);
 
   if (!epts.length && !spts.length) return null;
   const grp = new THREE.Group();
@@ -1966,7 +1982,7 @@ function palletCartonLineSegments(it) {
     const eg = new THREE.BufferGeometry();
     eg.setAttribute('position', new THREE.Float32BufferAttribute(epts, 3));
     grp.add(new THREE.Mesh(eg, new THREE.MeshBasicMaterial({
-      color: 0x1e293b, transparent: true, opacity: 0.92, depthWrite: false, side: THREE.DoubleSide,
+      color: 0x0f172a, transparent: true, opacity: 1, depthWrite: false, side: THREE.DoubleSide,
     })));
   }
   if (spts.length) {

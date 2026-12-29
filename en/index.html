@@ -777,7 +777,8 @@ function buildItems() {
         items.push({ refId:g.id, name: g.name + (nUnits>1 ? (' pallet '+(i+1)) : ''),
           L:unitL, W:unitW, H:unitH, weight: cnt*weight + (+g.palletWeight||0),
           allowRotate:true, allowInvert:false, priority:+g.priority||2, group:g.group||'',
-          isPallet:true, count:cnt, colorKey:g.id, palletH:palletH, goodsH:goodsH });
+          isPallet:true, count:cnt, colorKey:g.id, palletH:palletH, goodsH:goodsH,
+          isPartial: cnt < per });   // 零头托（不满一托）：只放地面、上面不叠（现场惯例）
       }
     } else {
       for (let i=0;i<qty;i++) {
@@ -854,6 +855,7 @@ function packBrick(items, spec, gap, ORDER) {
       name: p.name, refId: p.refId, priority: p.priority, group: p.group,
       isPallet: true, count: p.count, colorKey: p.colorKey, weight: p.weight,
       palletH: +p.palletH || 150, goodsH: +p.H - (+p.palletH || 150),
+      isPartial: !!p.isPartial,
     });
     c.usedVol += (st.L * st.W * (+p.H));
     c.usedWeight += (+p.weight);
@@ -946,10 +948,13 @@ function packBrick(items, spec, gap, ORDER) {
     const sliceLayered = (ORDER === 'inside');
     if (sliceLayered) {
       // 从待装池里挑「最高且能放进该列位」的托盘（超柜高/本柜限重的跳过）
+      // 零头托规则：① 零头托只放地面（空列位）；② 零头托之上不叠任何托盘（现场惯例：零头托垫最下/单独放）
       const pickFor = (st) => {
+        if (st.items.length > 0 && st.items[0].isPartial) return -1;   // ② 零头托上不叠
         let bi = -1, bH = -1;
         for (let i = 0; i < pool.length; i++) {
           const p = pool[i];
+          if (p.isPartial && st.usedH > 0) continue;                    // ① 零头托只放地面
           const newH = st.usedH + (+p.H);
           if (newH > inner.z1 + 1e-6) continue;                       // 超过柜高，放不下
           if (c.usedWeight + (+p.weight) > maxLoad + 1e-6) continue;   // 超本柜限重
@@ -965,6 +970,7 @@ function packBrick(items, spec, gap, ORDER) {
           name: p.name, refId: p.refId, priority: p.priority, group: p.group,
           isPallet: true, count: p.count, colorKey: p.colorKey, weight: p.weight,
           palletH: +p.palletH || 150, goodsH: +p.H - (+p.palletH || 150),
+          isPartial: !!p.isPartial,
         });
         c.usedVol += (st.L * st.W * (+p.H));
         c.usedWeight += (+p.weight);
@@ -1000,9 +1006,11 @@ function packBrick(items, spec, gap, ORDER) {
       while (anyPlaced) {
         anyPlaced = false;
         for (const st of stacks) {
+          if (st.items.length > 0 && st.items[0].isPartial) continue;   // 零头托上不叠
           let bi = -1, bH = -1;
           for (let i = 0; i < pool.length; i++) {
             const p = pool[i];
+            if (p.isPartial && st.usedH > 0) continue;                  // 零头托只放地面
             const newH = st.usedH + (+p.H);
             if (newH > inner.z1 + 1e-6) continue;                       // 超过柜高，放不下
             if (c.usedWeight + (+p.weight) > maxLoad + 1e-6) continue;   // 超本柜限重
@@ -1016,6 +1024,7 @@ function packBrick(items, spec, gap, ORDER) {
               name: p.name, refId: p.refId, priority: p.priority, group: p.group,
               isPallet: true, count: p.count, colorKey: p.colorKey, weight: p.weight,
               palletH: +p.palletH || 150, goodsH: +p.H - (+p.palletH || 150),
+              isPartial: !!p.isPartial,
             });
             c.usedVol += (st.L * st.W * (+p.H));
             c.usedWeight += (+p.weight);
@@ -1145,6 +1154,19 @@ function pack(items, spec, gap, order) {
     }
     c.points = kept;
   }
+  // 零头托规则（现场惯例：零头托放最下面/单独放，不往上叠）：
+  //   ① 零头托只放地面（z=0）；② 零头托之上不叠任何货。
+  //   整托之间不受限制——装得下几层叠几层。
+  function stackableAt(c, it, box){
+    if (it.isPallet && it.isPartial && box.z > B.z0 + 1e-6) return false;   // ① 零头托只放地面
+    if (box.z > B.z0 + 1e-6) {                                             // ② 零头托上不叠任何货
+      const sup = c.hash.query({x:box.x, y:box.y, z:box.z-1, L:box.L, W:box.W, H:2});
+      for (const b of sup) {
+        if (b.isPartial && Math.abs(b.z + b.H - box.z) < 1.5) return false;
+      }
+    }
+    return true;
+  }
   function findPlacement(it,c){
     const ors = orientations(it);
     if (isInside) {
@@ -1162,6 +1184,7 @@ function pack(items, spec, gap, order) {
             let ok = true;
             for (const b of cand) { if (overlaps(box,b)) { ok=false; break; } }
             if (!ok) continue;
+            if (!stackableAt(c, it, box)) continue;               // 零头托规则
             return {x:box.x,y:box.y,z:box.z,L,W,H};
           }
         }
@@ -1179,6 +1202,7 @@ function pack(items, spec, gap, order) {
           let ok = true;
           for (const b of cand) { if (overlaps(box,b)) { ok=false; break; } }
           if (!ok) continue;
+          if (!stackableAt(c, it, box)) continue;                 // 零头托规则
           const cost = costOf(box, it);
           if (cost < bestCost) { bestCost = cost; best = {x:box.x,y:box.y,z:box.z,L,W,H}; }
           break; // 该位置已找到可行朝向，取首个（与其它顺序的取向一致）
@@ -1201,6 +1225,7 @@ function pack(items, spec, gap, order) {
         let ok = true;
         for (const b of cand) { if (overlaps(box,b)) { ok=false; break; } }
         if (!ok) continue;
+        if (!stackableAt(c, it, box)) continue;                   // 零头托规则
         if (foundZ === null) foundZ = p.z;
         const cost = costOf(box, it);
         if (cost < bestCost) { bestCost = cost; best = {x:box.x,y:box.y,z:box.z,L,W,H}; }
@@ -1226,7 +1251,7 @@ function pack(items, spec, gap, order) {
   function apply(it,c,pl){
     const box = { ...pl, name:it.name, refId:it.refId, priority:it.priority, group:it.group,
       isPallet:it.isPallet, count:it.count, colorKey:it.colorKey, weight:it.weight,
-      palletH:it.palletH, goodsH:it.goodsH };
+      palletH:it.palletH, goodsH:it.goodsH, isPartial:!!it.isPartial };
     c.items.push(box); c.usedVol += pl.L*pl.W*pl.H; c.usedWeight += it.weight;
     c.hash.insert(box);
     addExtremePoints(c, box);
